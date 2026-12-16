@@ -133,6 +133,7 @@ PAGE = r"""<!DOCTYPE html>
            border: 1px solid #c3cdc8; background: #fff; color: inherit; }
   button.primary { background: #14694f; border-color: #14694f; color: #fff; font-weight: bold; }
   button.small { padding: 3px 10px; font-size: 13px; }
+  button.recording { background: #b3261e; border-color: #b3261e; color: #fff; font-weight: bold; }
   button:disabled { opacity: .45; cursor: not-allowed; }
   button:focus-visible { outline: 3px solid #8cc9b3; }
   #status { color: #14694f; }
@@ -154,7 +155,7 @@ PAGE = r"""<!DOCTYPE html>
 <body>
 <main>
   <h1>음성 변환 · 요약</h1>
-  <p class="sub">음성 파일을 올리면 텍스트로 바꾸고 한국어로 요약합니다.</p>
+  <p class="sub">음성 파일을 올리거나 직접 녹음하면 텍스트로 바꾸고 한국어로 요약합니다.</p>
 
   <section class="card">
     <label class="drop" id="drop">
@@ -164,6 +165,7 @@ PAGE = r"""<!DOCTYPE html>
     </label>
     <audio id="player" controls hidden></audio>
     <div class="row actions">
+      <button id="record">녹음하기</button>
       <button class="primary" id="run" disabled>변환하고 요약하기</button>
       <span id="status" role="status"></span>
     </div>
@@ -197,12 +199,17 @@ PAGE = r"""<!DOCTYPE html>
 <script>
 const $ = id => document.getElementById(id);
 const MAX_MB = __MAX_MB__;
-let file = null, name = "", summary = "", busy = false, timer = null;
+const RATE = 16000;  // Whisper가 사용하는 샘플레이트
+const MAX_RECORD_SEC = Math.floor((MAX_MB - 1) * 1024 * 1024 / (RATE * 2));  // WAV가 업로드 제한을 넘지 않는 길이
+let file = null, name = "", summary = "", busy = false, timer = null, recorder = null;
 
 function refresh() {
-  $("run").disabled = busy || !file;
-  $("again").disabled = busy || !$("text").value.trim();
-  $("file").disabled = busy;
+  $("record").disabled = busy;
+  $("record").textContent = recorder ? "녹음 중지" : "녹음하기";
+  $("record").classList.toggle("recording", !!recorder);
+  $("run").disabled = busy || !!recorder || !file;
+  $("again").disabled = busy || !!recorder || !$("text").value.trim();
+  $("file").disabled = busy || !!recorder;
   $("text").readOnly = busy;
   document.querySelectorAll("[data-copy],[data-save]").forEach(b => {
     b.disabled = !content(b.dataset.copy || b.dataset.save).trim();
@@ -224,7 +231,7 @@ function startStatus(message) {
 }
 
 function choose(f) {
-  if (!f || busy) return;
+  if (!f || busy || recorder) return;
   if (f.size > MAX_MB * 1024 * 1024) return setStatus(`파일이 너무 큽니다. ${MAX_MB}MB 이하만 가능합니다.`, true);
   file = f;
   $("fileName").textContent = f.name;
@@ -233,6 +240,66 @@ function choose(f) {
   $("player").hidden = false;
   setStatus("");
   refresh();
+}
+
+// 브라우저마다 녹음 형식(webm, mp4)이 달라서 16kHz 모노 WAV로 통일한다
+async function toWav(blob) {
+  const audio = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(await blob.arrayBuffer());
+  const channels = Array.from({ length: audio.numberOfChannels }, (_, i) => audio.getChannelData(i));
+  const size = audio.length * 2;
+  const view = new DataView(new ArrayBuffer(44 + size));
+  const write = (pos, s) => [...s].forEach((c, i) => view.setUint8(pos + i, c.charCodeAt(0)));
+  write(0, "RIFF"); view.setUint32(4, 36 + size, true); write(8, "WAVEfmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, RATE, true); view.setUint32(28, RATE * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  write(36, "data"); view.setUint32(40, size, true);
+  for (let i = 0; i < audio.length; i++) {
+    const sample = channels.reduce((sum, c) => sum + c[i], 0) / channels.length;
+    view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, sample)) * 32767, true);
+  }
+  return new File([view], "녹음.wav", { type: "audio/wav" });
+}
+
+async function startRecording() {
+  if (!navigator.mediaDevices || !window.MediaRecorder)
+    throw new Error("이 브라우저나 주소에서는 녹음할 수 없습니다. http://127.0.0.1:5000 으로 접속했는지 확인하세요.");
+  setStatus("마이크 권한을 확인하고 있습니다...");
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch (e) {
+    throw new Error(e.name === "NotAllowedError" ? "마이크 권한이 거부되었습니다. 브라우저 설정에서 허용해 주세요."
+      : e.name === "NotFoundError" ? "연결된 마이크가 없습니다."
+      : `마이크를 사용할 수 없습니다: ${e.message}`);
+  }
+  let limit;
+  try {
+    const rec = new MediaRecorder(stream), chunks = [];
+    rec.ondataavailable = e => chunks.push(e.data);
+    // 중지 버튼, 시간 제한, 마이크 연결 끊김 모두 여기로 온다
+    rec.onstop = async () => {
+      clearTimeout(limit);
+      stream.getTracks().forEach(t => t.stop());
+      recorder = null;
+      let wav = null;
+      await work(async () => {
+        setStatus("녹음을 정리하고 있습니다...");
+        try { wav = await toWav(new Blob(chunks, { type: rec.mimeType })); }
+        catch { throw new Error("녹음된 내용을 읽을 수 없습니다. 다시 녹음해 주세요."); }
+      });
+      if (!wav) return;
+      choose(wav);
+      if (file === wav) setStatus("녹음했습니다. 들어본 뒤 변환하고 요약하기를 누르세요.");
+    };
+    rec.start();
+    recorder = rec;
+    limit = setTimeout(() => rec.state !== "inactive" && rec.stop(), MAX_RECORD_SEC * 1000);
+  } catch (e) {
+    stream.getTracks().forEach(t => t.stop());
+    throw e;
+  }
+  $("player").pause();
+  startStatus(`녹음하고 있습니다... (최대 ${Math.floor(MAX_RECORD_SEC / 60)}분)`);
 }
 
 async function post(url, options) {
@@ -296,6 +363,10 @@ $("run").onclick = () => work(async () => {
   if (!data.text) throw new Error("음성에서 인식된 내용이 없습니다.");
   await summarize();
 });
+$("record").onclick = () => {
+  if (!recorder) return work(startRecording);
+  if (recorder.state !== "inactive") recorder.stop();
+};
 $("again").onclick = () => work(summarize);
 $("text").oninput = refresh;
 $("file").onchange = e => choose(e.target.files[0]);
