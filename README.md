@@ -21,8 +21,15 @@
     └── summary/       # 요약 결과
 ```
 
+
 ## 설치
-Python 3.14.6에서 개발했습니다. 아래 명령은 Windows PowerShell 기준입니다.
+
+Python 3.14.6에서 개발했습니다.
+
+### Windows PowerShell
+
+<details open>
+<summary>Windows PowerShell</summary>
 
 ```powershell
 git clone https://github.com/Oztalun/VoiceBrief.git
@@ -31,6 +38,39 @@ python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
+
+</details>
+
+### Windows Bash
+
+<details>
+<summary>Windows Bash (Git Bash)</summary>
+
+```bash
+git clone https://github.com/Oztalun/VoiceBrief.git
+cd VoiceBrief
+python -m venv .venv
+source .venv/Scripts/activate
+pip install -r requirements.txt
+```
+
+</details>
+
+### macOS
+
+<details>
+<summary>macOS (Terminal)</summary>
+
+```bash
+git clone https://github.com/Oztalun/VoiceBrief.git
+cd VoiceBrief
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+</details>
+
 
 ## HF 토큰 설정 (HF_TOKEN)
 1. [Hugging Face 토큰 설정](https://huggingface.co/settings/tokens)에서 Inference Providers 호출 권한이 있는 토큰을 발급합니다.
